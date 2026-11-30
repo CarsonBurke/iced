@@ -187,36 +187,67 @@ pub fn present(
         .unwrap_or_else(|| vec![Rectangle::with_size(viewport.logical_size())]);
 
     if damage.is_empty() {
-        if let Some(last_layers) = last_layers {
-            surface.layer_stack.push_front(last_layers.clone());
-        }
-    } else {
-        surface.layer_stack.push_front(renderer.layers().to_vec());
-        surface.background_color = background_color;
-
-        let damage = damage::group(
-            damage,
-            Rectangle::with_size(viewport.logical_size()),
-        );
-
-        let mut pixels = tiny_skia::PixmapMut::from_bytes(
-            bytemuck::cast_slice_mut(&mut buffer),
-            physical_size.width,
-            physical_size.height,
-        )
-        .expect("Create pixel map");
-
-        renderer.draw(
-            &mut pixels,
-            &mut surface.clip_mask,
-            viewport,
-            &damage,
-            background_color,
-        );
+        // Nothing on screen changed: leave the buffer unpresented. A commit
+        // here would make the compositor re-upload and re-composite an
+        // identical surface, and the age bookkeeping stays exact because the
+        // buffers were not swapped.
+        return Ok(());
     }
 
+    surface.layer_stack.push_front(renderer.layers().to_vec());
+    surface.background_color = background_color;
+
+    let bounds = Rectangle::with_size(viewport.logical_size());
+    let damage = damage::group(damage, bounds);
+
+    let mut pixels = tiny_skia::PixmapMut::from_bytes(
+        bytemuck::cast_slice_mut(&mut buffer),
+        physical_size.width,
+        physical_size.height,
+    )
+    .expect("Create pixel map");
+
+    renderer.draw(
+        &mut pixels,
+        &mut surface.clip_mask,
+        viewport,
+        &damage,
+        background_color,
+    );
+
+    // Tell the compositor which pixels changed, rounded out to whole
+    // physical pixels, instead of damaging the whole buffer.
+    let scale = viewport.scale_factor() as f32;
+    let regions: Vec<softbuffer::Rect> = damage
+        .iter()
+        .filter_map(|region| {
+            let region = *region * scale;
+            let x = region.x.floor().max(0.0);
+            let y = region.y.floor().max(0.0);
+            let right = (region.x + region.width)
+                .ceil()
+                .min(physical_size.width as f32);
+            let bottom = (region.y + region.height)
+                .ceil()
+                .min(physical_size.height as f32);
+
+            Some(softbuffer::Rect {
+                x: x as u32,
+                y: y as u32,
+                width: NonZeroU32::new((right - x) as u32)?,
+                height: NonZeroU32::new((bottom - y) as u32)?,
+            })
+        })
+        .collect();
+
     on_pre_present();
-    buffer.present().map_err(|_| compositor::SurfaceError::Lost)
+
+    if regions.is_empty() {
+        buffer.present()
+    } else {
+        buffer.present_with_damage(&regions)
+    }
+    .map_err(|_| compositor::SurfaceError::Lost)
 }
 
 pub fn screenshot(
