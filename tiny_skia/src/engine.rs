@@ -155,62 +155,81 @@ impl Engine {
             }
         }
 
-        pixels.fill_path(
-            &path,
-            &tiny_skia::Paint {
-                shader: match background {
-                    Background::Color(color) => {
-                        tiny_skia::Shader::SolidColor(into_color(*color))
-                    }
-                    Background::Gradient(Gradient::Linear(linear)) => {
-                        let (start, end) =
-                            linear.angle.to_distance(&quad.bounds);
-
-                        let stops: Vec<tiny_skia::GradientStop> = linear
-                            .stops
-                            .into_iter()
-                            .flatten()
-                            .map(|stop| {
-                                tiny_skia::GradientStop::new(
-                                    stop.offset,
-                                    tiny_skia::Color::from_rgba(
-                                        stop.color.b,
-                                        stop.color.g,
-                                        stop.color.r,
-                                        stop.color.a,
-                                    )
-                                    .expect("Create color"),
-                                )
-                            })
-                            .collect();
-
-                        tiny_skia::LinearGradient::new(
-                            tiny_skia::Point {
-                                x: start.x,
-                                y: start.y,
-                            },
-                            tiny_skia::Point { x: end.x, y: end.y },
-                            if stops.is_empty() {
-                                vec![tiny_skia::GradientStop::new(
-                                    0.0,
-                                    tiny_skia::Color::BLACK,
-                                )]
-                            } else {
-                                stops
-                            },
-                            tiny_skia::SpreadMode::Pad,
-                            tiny_skia::Transform::identity(),
-                        )
-                        .expect("Create linear gradient")
-                    }
+        let filled = match background {
+            Background::Color(color) => fill_rounded_rectangle(
+                pixels,
+                path_bounds * transformation,
+                fill_border_radius
+                    .map(|radius| radius * transformation.scale_factor()),
+                &tiny_skia::Paint {
+                    shader: tiny_skia::Shader::SolidColor(into_color(*color)),
+                    anti_alias: true,
+                    ..tiny_skia::Paint::default()
                 },
-                anti_alias: true,
-                ..tiny_skia::Paint::default()
-            },
-            tiny_skia::FillRule::EvenOdd,
-            transform,
-            clip_mask,
-        );
+                clip_mask,
+                clip_bounds,
+            ),
+            Background::Gradient(_) => false,
+        };
+
+        if !filled {
+            pixels.fill_path(
+                &path,
+                &tiny_skia::Paint {
+                    shader: match background {
+                        Background::Color(color) => {
+                            tiny_skia::Shader::SolidColor(into_color(*color))
+                        }
+                        Background::Gradient(Gradient::Linear(linear)) => {
+                            let (start, end) =
+                                linear.angle.to_distance(&quad.bounds);
+
+                            let stops: Vec<tiny_skia::GradientStop> = linear
+                                .stops
+                                .into_iter()
+                                .flatten()
+                                .map(|stop| {
+                                    tiny_skia::GradientStop::new(
+                                        stop.offset,
+                                        tiny_skia::Color::from_rgba(
+                                            stop.color.b,
+                                            stop.color.g,
+                                            stop.color.r,
+                                            stop.color.a,
+                                        )
+                                        .expect("Create color"),
+                                    )
+                                })
+                                .collect();
+
+                            tiny_skia::LinearGradient::new(
+                                tiny_skia::Point {
+                                    x: start.x,
+                                    y: start.y,
+                                },
+                                tiny_skia::Point { x: end.x, y: end.y },
+                                if stops.is_empty() {
+                                    vec![tiny_skia::GradientStop::new(
+                                        0.0,
+                                        tiny_skia::Color::BLACK,
+                                    )]
+                                } else {
+                                    stops
+                                },
+                                tiny_skia::SpreadMode::Pad,
+                                tiny_skia::Transform::identity(),
+                            )
+                            .expect("Create linear gradient")
+                        }
+                    },
+                    anti_alias: true,
+                    ..tiny_skia::Paint::default()
+                },
+                tiny_skia::FillRule::EvenOdd,
+                transform,
+                clip_mask,
+            );
+        }
 
         if border_width > 0.0 {
             // Border path is offset by half the border width
@@ -682,6 +701,224 @@ fn into_transform(transformation: Transformation) -> tiny_skia::Transform {
         tx: translation.x,
         ty: translation.y,
     }
+}
+
+/// Fills a rounded rectangle, given in physical pixels, without rasterizing
+/// all of it as an anti-aliased path.
+///
+/// A path fill supersamples every scanline it covers, which for a card or a
+/// row background is thousands of pixels whose coverage is plainly full. The
+/// rectangle is instead cut on whole-pixel lines into straight bands, filled
+/// as rectangles (anti-aliased only along their outer, fractional edges), and
+/// the parts holding the rounded corners, which alone go through the path
+/// rasterizer. Pieces meet on pixel boundaries, where both sides have full
+/// coverage, so no seam shows.
+///
+/// Returns `false`, having drawn nothing, when the shape cannot be cut that
+/// way (a circle, or corners too large for any straight band between them);
+/// the caller then fills the whole path.
+fn fill_rounded_rectangle(
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    bounds: Rectangle,
+    [top_left, top_right, bottom_right, bottom_left]: [f32; 4],
+    paint: &tiny_skia::Paint<'_>,
+    clip_mask: Option<&tiny_skia::Mask>,
+    clip_bounds: Rectangle,
+) -> bool {
+    let (left, top) = (bounds.x, bounds.y);
+    let (right, bottom) = (bounds.x + bounds.width, bounds.y + bounds.height);
+
+    if !(bounds.width > 0.0 && bounds.height > 0.0) {
+        return false;
+    }
+
+    // The clip mask is `clip_bounds` rasterized without anti-aliasing: the
+    // pixels whose centres it holds. Cutting the straight bands to those
+    // pixels instead of masking them gives the same pixels, and lets an
+    // opaque band be filled as a plain run of stores rather than blended
+    // through the mask one pixel at a time.
+    let clip = clip_mask.map(|_| {
+        let snap = |at: f32| (at - 0.5).ceil();
+        (
+            snap(clip_bounds.x),
+            snap(clip_bounds.y),
+            snap(clip_bounds.x + clip_bounds.width),
+            snap(clip_bounds.y + clip_bounds.height),
+        )
+    });
+    let mut rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let (x0, y0, x1, y1) = match clip {
+            Some((left, top, right, bottom)) => {
+                (x0.max(left), y0.max(top), x1.min(right), y1.min(bottom))
+            }
+            None => (x0, y0, x1, y1),
+        };
+        if x0 < x1
+            && y0 < y1
+            && let Some(rect) = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1)
+        {
+            pixels.fill_rect(rect, paint, Transform::identity(), None);
+        }
+    };
+
+    if top_left == 0.0
+        && top_right == 0.0
+        && bottom_right == 0.0
+        && bottom_left == 0.0
+    {
+        rect(left, top, right, bottom);
+        return true;
+    }
+
+    // The straight bands lie between these whole-pixel lines.
+    let inner_left = (left + top_left.max(bottom_left)).ceil();
+    let inner_right = (right - top_right.max(bottom_right)).floor();
+    let inner_top = (top + top_left.max(top_right)).ceil();
+    let inner_bottom = (bottom - bottom_left.max(bottom_right)).floor();
+    let columns = inner_left < inner_right;
+    let rows = inner_top < inner_bottom;
+
+    if !columns && !rows {
+        return false;
+    }
+
+    // Corners go clockwise, as in `rounded_rectangle`, so each arc bulges
+    // outwards.
+    let corner = |builder: &mut tiny_skia::PathBuilder,
+                  (x_from, y_from): (f32, f32),
+                  (x_to, y_to): (f32, f32),
+                  radius: f32| {
+        maybe_line_to(builder, x_from, y_from);
+        if radius > 0.0 {
+            arc_to(builder, x_from, y_from, x_to, y_to, radius);
+        } else {
+            maybe_line_to(builder, x_to, y_to);
+        }
+    };
+    let top_left_corner = |builder: &mut tiny_skia::PathBuilder| {
+        corner(
+            builder,
+            (left, top + top_left),
+            (left + top_left, top),
+            top_left,
+        );
+    };
+    let top_right_corner = |builder: &mut tiny_skia::PathBuilder| {
+        corner(
+            builder,
+            (right - top_right, top),
+            (right, top + top_right),
+            top_right,
+        );
+    };
+    let bottom_right_corner = |builder: &mut tiny_skia::PathBuilder| {
+        corner(
+            builder,
+            (right, bottom - bottom_right),
+            (right - bottom_right, bottom),
+            bottom_right,
+        );
+    };
+    let bottom_left_corner = |builder: &mut tiny_skia::PathBuilder| {
+        corner(
+            builder,
+            (left + bottom_left, bottom),
+            (left, bottom - bottom_left),
+            bottom_left,
+        );
+    };
+
+    let mut pieces = Vec::with_capacity(4);
+    let mut piece = |start: (f32, f32),
+                     draw: &dyn Fn(&mut tiny_skia::PathBuilder),
+                     end: &[(f32, f32)]| {
+        let mut builder = tiny_skia::PathBuilder::new();
+        builder.move_to(start.0, start.1);
+        draw(&mut builder);
+        for &(x, y) in end {
+            maybe_line_to(&mut builder, x, y);
+        }
+        builder.close();
+        if let Some(path) = builder.finish() {
+            pieces.push(path);
+        }
+    };
+
+    if columns && rows {
+        rect(inner_left, top, inner_right, bottom);
+        rect(left, inner_top, inner_left, inner_bottom);
+        rect(inner_right, inner_top, right, inner_bottom);
+        piece(
+            (left, inner_top),
+            &top_left_corner,
+            &[(inner_left, top), (inner_left, inner_top)],
+        );
+        piece(
+            (inner_right, top),
+            &top_right_corner,
+            &[(right, inner_top), (inner_right, inner_top)],
+        );
+        piece(
+            (right, inner_bottom),
+            &bottom_right_corner,
+            &[(inner_right, bottom), (inner_right, inner_bottom)],
+        );
+        piece(
+            (inner_left, bottom),
+            &bottom_left_corner,
+            &[(left, inner_bottom), (inner_left, inner_bottom)],
+        );
+    } else if columns {
+        // A pill lying down: a straight middle and two round caps.
+        rect(inner_left, top, inner_right, bottom);
+        piece(
+            (inner_left, bottom),
+            &|builder| {
+                bottom_left_corner(builder);
+                top_left_corner(builder);
+            },
+            &[(inner_left, top)],
+        );
+        piece(
+            (inner_right, top),
+            &|builder| {
+                top_right_corner(builder);
+                bottom_right_corner(builder);
+            },
+            &[(inner_right, bottom)],
+        );
+    } else {
+        // A pill standing up.
+        rect(left, inner_top, right, inner_bottom);
+        piece(
+            (left, inner_top),
+            &|builder| {
+                top_left_corner(builder);
+                top_right_corner(builder);
+            },
+            &[(right, inner_top)],
+        );
+        piece(
+            (right, inner_bottom),
+            &|builder| {
+                bottom_right_corner(builder);
+                bottom_left_corner(builder);
+            },
+            &[(left, inner_bottom)],
+        );
+    }
+
+    for path in &pieces {
+        pixels.fill_path(
+            path,
+            paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            clip_mask,
+        );
+    }
+
+    true
 }
 
 fn rounded_rectangle(
