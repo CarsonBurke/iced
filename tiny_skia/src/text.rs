@@ -192,8 +192,6 @@ fn draw(
 ) {
     let position = position * transformation;
 
-    let mut swash = cosmic_text::SwashCache::new();
-
     for run in buffer.layout_runs() {
         for glyph in run.glyphs {
             let physical_glyph = glyph.physical(
@@ -205,7 +203,6 @@ fn draw(
                 physical_glyph.cache_key,
                 glyph.color_opt.map(from_color).unwrap_or(color),
                 font_system,
-                &mut swash,
             ) {
                 let pixmap = tiny_skia::PixmapRef::from_bytes(
                     buffer,
@@ -244,14 +241,26 @@ fn from_color(color: cosmic_text::Color) -> Color {
     Color::from_rgba8(r, g, b, a as f32 / 255.0)
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct GlyphCache {
+    /// One rasterizer for every draw, so its scaler state and scratch
+    /// buffers survive between frames instead of being rebuilt per text.
+    swash: Swash,
     entries: FxHashMap<
         (cosmic_text::CacheKey, [u8; 3]),
         (Vec<u32>, cosmic_text::Placement),
     >,
     recently_used: FxHashSet<(cosmic_text::CacheKey, [u8; 3])>,
     trim_count: usize,
+}
+
+#[derive(Debug)]
+struct Swash(cosmic_text::SwashCache);
+
+impl Default for Swash {
+    fn default() -> Self {
+        Swash(cosmic_text::SwashCache::new())
+    }
 }
 
 impl GlyphCache {
@@ -267,14 +276,14 @@ impl GlyphCache {
         cache_key: cosmic_text::CacheKey,
         color: Color,
         font_system: &mut cosmic_text::FontSystem,
-        swash: &mut cosmic_text::SwashCache,
     ) -> Option<(&[u8], cosmic_text::Placement)> {
         let [r, g, b, _a] = color.into_rgba8();
         let key = (cache_key, [r, g, b]);
 
         if let hash_map::Entry::Vacant(entry) = self.entries.entry(key) {
             // TODO: Outline support
-            let image = swash.get_image_uncached(font_system, cache_key)?;
+            let image =
+                self.swash.0.get_image_uncached(font_system, cache_key)?;
 
             let glyph_size = image.placement.width as usize
                 * image.placement.height as usize;
