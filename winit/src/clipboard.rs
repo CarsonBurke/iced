@@ -20,8 +20,16 @@ use window_clipboard::{
 
 /// A buffer for short-term storage and transfer within and between
 /// applications.
+///
+/// The underlying connection, and the worker thread it runs, is opened the
+/// first time the clipboard or drag and drop is used: an application that
+/// never copies, pastes or drags never pays for a thread that wakes on every
+/// Wayland event.
 pub struct Clipboard {
-    state: State,
+    // Field order is load-bearing: the connection must drop before the
+    // window it was opened for.
+    state: std::cell::OnceCell<State>,
+    target: Option<(Arc<dyn Window>, ControlSender)>,
     pub(crate) requested_logical_size: Arc<Mutex<Option<LogicalSize<f32>>>>,
 }
 
@@ -80,6 +88,18 @@ impl Clipboard {
         window: Arc<dyn Window>,
         sender: ControlSender,
     ) -> Clipboard {
+        Clipboard {
+            state: std::cell::OnceCell::new(),
+            target: Some((window, sender)),
+            requested_logical_size: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn open(&self) -> State {
+        let Some((window, sender)) = &self.target else {
+            return State::Unavailable;
+        };
+
         #[allow(unsafe_code)]
         let state =
             unsafe { window_clipboard::Clipboard::connect(window.as_ref()) }
@@ -87,45 +107,48 @@ impl Clipboard {
                 .map(|c| State::Connected {
                     clipboard: c,
                     sender: sender.clone(),
-                    window,
+                    window: window.clone(),
                     queued_events: Vec::new(),
                 })
                 .unwrap_or(State::Unavailable);
 
         #[cfg(wayland_platform)]
         if let State::Connected { clipboard, .. } = &state {
-            clipboard.init_dnd(Box::new(sender));
+            clipboard.init_dnd(Box::new(sender.clone()));
         }
 
-        Clipboard {
-            state,
-            requested_logical_size: Arc::new(Mutex::new(None)),
-        }
+        state
+    }
+
+    fn state(&self) -> &State {
+        self.state.get_or_init(|| self.open())
+    }
+
+    fn state_mut(&mut self) -> &mut State {
+        let _ = self.state();
+        self.state
+            .get_mut()
+            .expect("Clipboard state is initialized")
     }
 
     pub(crate) fn proxy(&self) -> Option<winit::event_loop::EventLoopProxy> {
-        if let State::Connected {
-            sender: ControlSender { proxy, .. },
-            ..
-        } = &self.state
-        {
-            Some(proxy.clone())
-        } else {
-            None
-        }
+        self.target
+            .as_ref()
+            .map(|(_, ControlSender { proxy, .. })| proxy.clone())
     }
 
     /// Creates a new [`Clipboard`] that isn't associated with a window.
     /// This clipboard will never contain a copied value.
     pub fn unconnected() -> Clipboard {
         Clipboard {
-            state: State::Unavailable,
+            state: std::cell::OnceCell::from(State::Unavailable),
+            target: None,
             requested_logical_size: Arc::new(Mutex::new(None)),
         }
     }
 
     pub(crate) fn get_queued(&mut self) -> Vec<StartDnd> {
-        match &mut self.state {
+        match self.state_mut() {
             State::Connected { queued_events, .. } => {
                 std::mem::take(queued_events)
             }
@@ -138,7 +161,7 @@ impl Clipboard {
 
     /// Reads the current content of the [`Clipboard`] as text.
     pub fn read(&self, kind: Kind) -> Option<String> {
-        match &self.state {
+        match self.state() {
             State::Connected { clipboard, .. } => match kind {
                 Kind::Standard => clipboard.read().ok(),
                 Kind::Primary => clipboard.read_primary().and_then(Result::ok),
@@ -149,7 +172,7 @@ impl Clipboard {
 
     /// Writes the given text contents to the [`Clipboard`].
     pub fn write(&mut self, kind: Kind, contents: String) {
-        match &mut self.state {
+        match self.state_mut() {
             State::Connected { clipboard, .. } => {
                 let result = match kind {
                     Kind::Standard => clipboard.write(contents),
@@ -171,10 +194,7 @@ impl Clipboard {
 
     /// Returns the identifier of the window used to create the [`Clipboard`], if any.
     pub fn window_id(&self) -> Option<WindowId> {
-        match &self.state {
-            State::Connected { window, .. } => Some(window.id()),
-            State::Unavailable => None,
-        }
+        self.target.as_ref().map(|(window, _)| window.id())
     }
 
     pub fn read_data(
@@ -182,7 +202,7 @@ impl Clipboard {
         kind: Kind,
         mimes: Vec<String>,
     ) -> Option<(Vec<u8>, String)> {
-        match (&self.state, kind) {
+        match (self.state(), kind) {
             (State::Connected { clipboard, .. }, Kind::Standard) => {
                 clipboard.read_raw(mimes).and_then(|res| res.ok())
             }
@@ -200,7 +220,7 @@ impl Clipboard {
             Box<dyn Send + Sync + 'static + mime::AsMimeTypes>,
         >,
     ) {
-        match (&mut self.state, kind) {
+        match (self.state_mut(), kind) {
             (State::Connected { clipboard, .. }, Kind::Standard) => {
                 _ = clipboard.write_data(contents)
             }
@@ -219,7 +239,7 @@ impl Clipboard {
         content: Box<dyn mime::AsMimeTypes + Send + 'static>,
         actions: DndAction,
     ) {
-        match &mut self.state {
+        match self.state_mut() {
             State::Connected {
                 queued_events,
                 sender,
@@ -248,7 +268,13 @@ impl Clipboard {
         surface: DndSurface,
         rectangles: Vec<DndDestinationRectangle>,
     ) {
-        match &self.state {
+        // Clearing destinations on a connection that was never opened is a
+        // no-op; don't open one just to do it.
+        if rectangles.is_empty() && self.state.get().is_none() {
+            return;
+        }
+
+        match self.state() {
             State::Connected { clipboard, .. } => {
                 trace!(
                     target: "iced::winit::clipboard",
@@ -276,14 +302,14 @@ impl Clipboard {
     }
 
     pub fn end_dnd(&self) {
-        match &self.state {
+        match self.state() {
             State::Connected { clipboard, .. } => _ = clipboard.end_dnd(),
             State::Unavailable => {}
         }
     }
 
     pub fn peek_dnd(&self, mime: String) -> Option<(Vec<u8>, String)> {
-        match &self.state {
+        match self.state() {
             State::Connected { clipboard, .. } => clipboard
                 .peek_offer::<ClipboardData>(Some(Cow::Owned(mime)))
                 .ok()
@@ -293,7 +319,7 @@ impl Clipboard {
     }
 
     pub fn set_action(&self, action: DndAction) {
-        match &self.state {
+        match self.state() {
             State::Connected { clipboard, .. } => {
                 _ = clipboard.set_action(action)
             }
@@ -314,7 +340,7 @@ impl Clipboard {
         content: Box<dyn mime::AsMimeTypes + Send + 'static>,
         actions: DndAction,
     ) {
-        match &self.state {
+        match self.state() {
             State::Connected { clipboard, .. } => {
                 _ = clipboard.start_dnd(
                     internal,
@@ -331,7 +357,7 @@ impl Clipboard {
 
 impl crate::core::Clipboard for Clipboard {
     fn read(&self, kind: Kind) -> Option<String> {
-        match (&self.state, kind) {
+        match (self.state(), kind) {
             (State::Connected { clipboard, .. }, Kind::Standard) => {
                 clipboard.read().ok()
             }
@@ -343,7 +369,7 @@ impl crate::core::Clipboard for Clipboard {
     }
 
     fn write(&mut self, kind: Kind, contents: String) {
-        match (&mut self.state, kind) {
+        match (self.state_mut(), kind) {
             (State::Connected { clipboard, .. }, Kind::Standard) => {
                 _ = clipboard.write(contents)
             }
@@ -359,7 +385,7 @@ impl crate::core::Clipboard for Clipboard {
         kind: Kind,
         mimes: Vec<String>,
     ) -> Option<(Vec<u8>, String)> {
-        match (&self.state, kind) {
+        match (self.state(), kind) {
             (State::Connected { clipboard, .. }, Kind::Standard) => {
                 clipboard.read_raw(mimes).and_then(|res| res.ok())
             }
@@ -377,7 +403,7 @@ impl crate::core::Clipboard for Clipboard {
             Box<dyn Send + Sync + 'static + mime::AsMimeTypes>,
         >,
     ) {
-        match (&mut self.state, kind) {
+        match (self.state_mut(), kind) {
             (State::Connected { clipboard, .. }, Kind::Standard) => {
                 _ = clipboard.write_data(contents)
             }
@@ -396,7 +422,7 @@ impl crate::core::Clipboard for Clipboard {
         content: Box<dyn mime::AsMimeTypes + Send + 'static>,
         actions: DndAction,
     ) {
-        match &mut self.state {
+        match self.state_mut() {
             State::Connected {
                 queued_events,
                 sender,
@@ -426,7 +452,13 @@ impl crate::core::Clipboard for Clipboard {
         surface: DndSurface,
         rectangles: Vec<DndDestinationRectangle>,
     ) {
-        match &self.state {
+        // Clearing destinations on a connection that was never opened is a
+        // no-op; don't open one just to do it.
+        if rectangles.is_empty() && self.state.get().is_none() {
+            return;
+        }
+
+        match self.state() {
             State::Connected { clipboard, .. } => {
                 trace!(
                     target: "iced::winit::clipboard",
@@ -454,14 +486,14 @@ impl crate::core::Clipboard for Clipboard {
     }
 
     fn end_dnd(&self) {
-        match &self.state {
+        match self.state() {
             State::Connected { clipboard, .. } => _ = clipboard.end_dnd(),
             State::Unavailable => {}
         }
     }
 
     fn peek_dnd(&self, mime: String) -> Option<(Vec<u8>, String)> {
-        match &self.state {
+        match self.state() {
             State::Connected { clipboard, .. } => clipboard
                 .peek_offer::<ClipboardData>(Some(Cow::Owned(mime)))
                 .ok()
@@ -471,7 +503,7 @@ impl crate::core::Clipboard for Clipboard {
     }
 
     fn set_action(&self, action: DndAction) {
-        match &self.state {
+        match self.state() {
             State::Connected { clipboard, .. } => {
                 _ = clipboard.set_action(action)
             }
