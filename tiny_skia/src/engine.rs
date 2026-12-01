@@ -783,6 +783,7 @@ fn fill_rounded_rectangle(
     // of masking them, gives the same pixels, and lets an opaque band be
     // filled as a plain run of stores rather than blended through the mask
     // one pixel at a time.
+    let size = (pixels.width(), pixels.height());
     let clip = clip_mask.map(|_| clip_lines(clip_bounds));
     let mut rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
         fill_band(pixels, paint, clip, x0, y0, x1, y1);
@@ -855,10 +856,21 @@ fn fill_rounded_rectangle(
         );
     };
 
+    // Each piece lies within the box of its two corners given first. Building
+    // its arcs is the costly part of a piece, and is wasted on one the pixmap
+    // leaves out, as most damage regions a card is cut into do.
     let mut pieces = Vec::with_capacity(4);
-    let mut piece = |start: (f32, f32),
+    let mut piece = |(x0, y0): (f32, f32),
+                     (x1, y1): (f32, f32),
+                     start: (f32, f32),
                      draw: &dyn Fn(&mut tiny_skia::PathBuilder),
                      end: &[(f32, f32)]| {
+        if !tiny_skia::Rect::from_ltrb(x0, y0, x1, y1)
+            .is_some_and(|bounds| reaches(size, bounds))
+        {
+            return;
+        }
+
         let mut builder = tiny_skia::PathBuilder::new();
         builder.move_to(start.0, start.1);
         draw(&mut builder);
@@ -876,21 +888,29 @@ fn fill_rounded_rectangle(
         rect(left, inner_top, inner_left, inner_bottom);
         rect(inner_right, inner_top, right, inner_bottom);
         piece(
+            (left, top),
+            (inner_left, inner_top),
             (left, inner_top),
             &top_left_corner,
             &[(inner_left, top), (inner_left, inner_top)],
         );
         piece(
             (inner_right, top),
+            (right, inner_top),
+            (inner_right, top),
             &top_right_corner,
             &[(right, inner_top), (inner_right, inner_top)],
         );
         piece(
+            (inner_right, inner_bottom),
+            (right, bottom),
             (right, inner_bottom),
             &bottom_right_corner,
             &[(inner_right, bottom), (inner_right, inner_bottom)],
         );
         piece(
+            (left, inner_bottom),
+            (inner_left, bottom),
             (inner_left, bottom),
             &bottom_left_corner,
             &[(left, inner_bottom), (inner_left, inner_bottom)],
@@ -899,6 +919,8 @@ fn fill_rounded_rectangle(
         // A pill lying down: a straight middle and two round caps.
         rect(inner_left, top, inner_right, bottom);
         piece(
+            (left, top),
+            (inner_left, bottom),
             (inner_left, bottom),
             &|builder| {
                 bottom_left_corner(builder);
@@ -907,6 +929,8 @@ fn fill_rounded_rectangle(
             &[(inner_left, top)],
         );
         piece(
+            (inner_right, top),
+            (right, bottom),
             (inner_right, top),
             &|builder| {
                 top_right_corner(builder);
@@ -918,6 +942,8 @@ fn fill_rounded_rectangle(
         // A pill standing up.
         rect(left, inner_top, right, inner_bottom);
         piece(
+            (left, top),
+            (right, inner_top),
             (left, inner_top),
             &|builder| {
                 top_left_corner(builder);
@@ -926,6 +952,8 @@ fn fill_rounded_rectangle(
             &[(right, inner_top)],
         );
         piece(
+            (left, inner_bottom),
+            (right, bottom),
             (right, inner_bottom),
             &|builder| {
                 bottom_right_corner(builder);
@@ -1003,6 +1031,7 @@ fn fill_rounded_border(
         return false;
     }
 
+    let size = (pixels.width(), pixels.height());
     let clip = clip_mask.map(|_| clip_lines(clip_bounds));
     let mut rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
         fill_band(pixels, paint, clip, x0, y0, x1, y1);
@@ -1039,6 +1068,20 @@ fn fill_rounded_border(
     let mut pieces = Vec::with_capacity(4);
 
     for corner in 0..4 {
+        // As for a background, skip building a corner the pixmap leaves out.
+        let (x0, y0, x1, y1) = match corner {
+            0 => (left, top, inner_left, inner_top),
+            1 => (inner_right, top, right, inner_top),
+            2 => (inner_right, inner_bottom, right, bottom),
+            _ => (left, inner_bottom, inner_left, bottom),
+        };
+
+        if !tiny_skia::Rect::from_ltrb(x0, y0, x1, y1)
+            .is_some_and(|bounds| reaches(size, bounds))
+        {
+            continue;
+        }
+
         let mut builder = tiny_skia::PathBuilder::new();
 
         match corner {
@@ -1138,6 +1181,19 @@ fn fill_rounded_border(
     true
 }
 
+/// Whether a shape within `bounds` may shade any pixel of a pixmap of `size`.
+///
+/// tiny-skia sets up a whole raster pipeline for a path before it finds the
+/// path misses the pixmap, so a corner piece of a card is worth skipping in
+/// every damage region that leaves the corner out. A pixel of margin keeps
+/// the anti-aliased fringe.
+fn reaches((width, height): (u32, u32), bounds: tiny_skia::Rect) -> bool {
+    bounds.right() > -1.0
+        && bounds.bottom() > -1.0
+        && bounds.left() < width as f32 + 1.0
+        && bounds.top() < height as f32 + 1.0
+}
+
 /// The pixels a rectangular clip mask for `clip_bounds` holds, as whole-pixel
 /// lines: the mask is `clip_bounds` rasterized without anti-aliasing, which
 /// keeps the pixels whose centres it holds.
@@ -1170,12 +1226,22 @@ fn fill_band(
     x1: f32,
     y1: f32,
 ) {
-    let (x0, y0, x1, y1) = match clip {
-        Some((left, top, right, bottom)) => {
-            (x0.max(left), y0.max(top), x1.min(right), y1.min(bottom))
-        }
-        None => (x0, y0, x1, y1),
-    };
+    // The edges of the pixmap are whole-pixel lines too. tiny-skia sets up a
+    // whole raster pipeline for a rectangle before it finds that the
+    // rectangle misses the pixmap, which, for a card cut into a damage
+    // region at a time, would be most of the bands it is cut into.
+    let (left, top, right, bottom) = clip.unwrap_or((
+        0.0,
+        0.0,
+        pixels.width() as f32,
+        pixels.height() as f32,
+    ));
+    let (x0, y0, x1, y1) = (
+        x0.max(left).max(0.0),
+        y0.max(top).max(0.0),
+        x1.min(right).min(pixels.width() as f32),
+        y1.min(bottom).min(pixels.height() as f32),
+    );
 
     if !(x0 < x1 && y0 < y1) {
         return;
