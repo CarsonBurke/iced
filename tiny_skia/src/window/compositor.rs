@@ -3,7 +3,7 @@ use crate::graphics::compositor::{self, Information};
 use crate::graphics::damage;
 use crate::graphics::error::{self, Error};
 use crate::graphics::{self, Shell, Viewport};
-use crate::{Layer, Renderer, Settings};
+use crate::{Layer, Renderer, Settings, region};
 
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
@@ -155,50 +155,54 @@ pub fn present(
 ) -> Result<(), compositor::SurfaceError> {
     let physical_size = viewport.physical_size();
 
+    let diff = |last_layers: &[Layer], layers: &[Layer]| {
+        damage::diff(
+            last_layers,
+            layers,
+            |layer| vec![layer.bounds],
+            Layer::damage,
+        )
+    };
+
+    // What changed since the frame on screen.
+    let changes = surface
+        .layer_stack
+        .front()
+        .filter(|_| surface.background_color == background_color)
+        .map(|last_layers| diff(last_layers, renderer.layers()));
+
+    if changes.as_ref().is_some_and(Vec::is_empty) {
+        // Nothing on screen would change: don't draw or commit at all. A
+        // commit would make the compositor re-upload and re-composite an
+        // identical surface.
+        return Ok(());
+    }
+
     let mut buffer = surface
         .window
         .buffer_mut()
         .map_err(|_| compositor::SurfaceError::Lost)?;
 
-    let last_layers = {
-        let age = buffer.age();
+    let age = buffer.age();
 
-        surface.max_age = surface.max_age.max(age);
-        surface.layer_stack.truncate(surface.max_age as usize);
+    surface.max_age = surface.max_age.max(age);
+    surface.layer_stack.truncate(surface.max_age as usize);
 
-        if age > 0 {
-            surface.layer_stack.get(age as usize - 1)
-        } else {
-            None
-        }
-    };
-
-    let damage = last_layers
-        .and_then(|last_layers| {
-            (surface.background_color == background_color).then(|| {
-                damage::diff(
-                    last_layers,
-                    renderer.layers(),
-                    |layer| vec![layer.bounds],
-                    Layer::damage,
-                )
-            })
-        })
-        .unwrap_or_else(|| vec![Rectangle::with_size(viewport.logical_size())]);
-
-    if damage.is_empty() {
-        // Nothing on screen changed: leave the buffer unpresented. A commit
-        // here would make the compositor re-upload and re-composite an
-        // identical surface, and the age bookkeeping stays exact because the
-        // buffers were not swapped.
-        return Ok(());
+    // What changed since the frame this buffer last held, which is what
+    // needs drawing into it.
+    let damage = match age {
+        0 => None,
+        1 => changes.clone(),
+        _ => surface
+            .layer_stack
+            .get(age as usize - 1)
+            .filter(|_| surface.background_color == background_color)
+            .map(|last_layers| diff(last_layers, renderer.layers())),
     }
+    .unwrap_or_else(|| vec![Rectangle::with_size(viewport.logical_size())]);
 
     surface.layer_stack.push_front(renderer.layers().to_vec());
     surface.background_color = background_color;
-
-    let bounds = Rectangle::with_size(viewport.logical_size());
-    let damage = damage::group(damage, bounds);
 
     let mut pixels = tiny_skia::PixmapMut::from_bytes(
         bytemuck::cast_slice_mut(&mut buffer),
@@ -215,27 +219,25 @@ pub fn present(
         background_color,
     );
 
-    // Tell the compositor which pixels changed, rounded out to whole
-    // physical pixels, instead of damaging the whole buffer.
-    let scale = viewport.scale_factor() as f32;
-    let regions: Vec<softbuffer::Rect> = damage
-        .iter()
+    // Tell the compositor which pixels differ from the frame on screen,
+    // instead of damaging the whole buffer.
+    let regions: Vec<softbuffer::Rect> = changes
+        .map(|changes| {
+            region::from_damage(
+                &changes,
+                viewport.scale_factor() as f32,
+                physical_size.width,
+                physical_size.height,
+            )
+        })
+        .unwrap_or_default()
+        .into_iter()
         .filter_map(|region| {
-            let region = *region * scale;
-            let x = region.x.floor().max(0.0);
-            let y = region.y.floor().max(0.0);
-            let right = (region.x + region.width)
-                .ceil()
-                .min(physical_size.width as f32);
-            let bottom = (region.y + region.height)
-                .ceil()
-                .min(physical_size.height as f32);
-
             Some(softbuffer::Rect {
-                x: x as u32,
-                y: y as u32,
-                width: NonZeroU32::new((right - x) as u32)?,
-                height: NonZeroU32::new((bottom - y) as u32)?,
+                x: region.x,
+                y: region.y,
+                width: NonZeroU32::new(region.width)?,
+                height: NonZeroU32::new(region.height)?,
             })
         })
         .collect();
