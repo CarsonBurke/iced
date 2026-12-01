@@ -44,8 +44,9 @@ impl Engine {
             return;
         }
 
-        let clip_mask = (!physical_bounds.is_within_strict(&clip_bounds))
-            .then_some(clip_mask as &_);
+        let clip_mask = (!physical_bounds.is_within_strict(&clip_bounds)
+            && !covers(clip_bounds, clip_mask))
+        .then_some(clip_mask as &_);
 
         let transform = into_transform(transformation);
 
@@ -259,12 +260,24 @@ impl Engine {
             }
 
             // Stroking a path works well in this case
-            if is_simple_border {
-                let border_path =
-                    rounded_rectangle(border_bounds, border_radius);
+            let scale = transformation.scale_factor();
+            let outer_radius = border_radius.map(|radius| {
+                if radius > 0.0 {
+                    (radius + border_width / 2.0) * scale
+                } else {
+                    0.0
+                }
+            });
+            let inner_radius = border_radius
+                .map(|radius| (radius - border_width / 2.0).max(0.0) * scale);
 
-                pixels.stroke_path(
-                    &border_path,
+            if is_simple_border {
+                if !fill_rounded_border(
+                    pixels,
+                    quad.bounds * transformation,
+                    outer_radius,
+                    inner_radius,
+                    border_width * scale,
                     &tiny_skia::Paint {
                         shader: tiny_skia::Shader::SolidColor(into_color(
                             quad.border.color,
@@ -272,13 +285,29 @@ impl Engine {
                         anti_alias: true,
                         ..tiny_skia::Paint::default()
                     },
-                    &tiny_skia::Stroke {
-                        width: border_width,
-                        ..tiny_skia::Stroke::default()
-                    },
-                    transform,
                     clip_mask,
-                );
+                    clip_bounds,
+                ) {
+                    let border_path =
+                        rounded_rectangle(border_bounds, border_radius);
+
+                    pixels.stroke_path(
+                        &border_path,
+                        &tiny_skia::Paint {
+                            shader: tiny_skia::Shader::SolidColor(into_color(
+                                quad.border.color,
+                            )),
+                            anti_alias: true,
+                            ..tiny_skia::Paint::default()
+                        },
+                        &tiny_skia::Stroke {
+                            width: border_width,
+                            ..tiny_skia::Stroke::default()
+                        },
+                        transform,
+                        clip_mask,
+                    );
+                }
             } else {
                 // Draw corners that have too small border radii as having no border radius,
                 // but mask them with the rounded rectangle with the correct border radius.
@@ -306,11 +335,18 @@ impl Engine {
                 };
                 let path = rounded_rectangle(zero_bounds, fill_border_radius);
 
+                // The temporary pixmap has its own origin: only the
+                // scale of the transformation applies inside it.
+                let local_transform = tiny_skia::Transform::from_scale(
+                    transformation.scale_factor(),
+                    transformation.scale_factor(),
+                );
+
                 quad_mask.fill_path(
                     &path,
                     tiny_skia::FillRule::EvenOdd,
                     true,
-                    transform,
+                    local_transform,
                 );
                 let path_bounds = Rectangle {
                     x: (border_width / 2.0),
@@ -335,7 +371,7 @@ impl Engine {
                         width: border_width,
                         ..tiny_skia::Stroke::default()
                     },
-                    transform,
+                    local_transform,
                     Some(&quad_mask),
                 );
 
@@ -382,14 +418,16 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask =
-                    match physical_bounds.is_within_strict(&clip_bounds) {
-                        true => None,
-                        false => {
-                            adjust_clip_mask(clip_mask, clip_bounds);
-                            Some(clip_mask as &_)
-                        }
-                    };
+                let clip_mask = match physical_bounds
+                    .is_within_strict(&clip_bounds)
+                    || covers(clip_bounds, clip_mask)
+                {
+                    true => None,
+                    false => {
+                        adjust_clip_mask(clip_mask, clip_bounds);
+                        Some(clip_mask as &_)
+                    }
+                };
 
                 self.text_pipeline.draw_paragraph(
                     paragraph,
@@ -421,14 +459,16 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask =
-                    match physical_bounds.is_within_strict(&clip_bounds) {
-                        true => None,
-                        false => {
-                            adjust_clip_mask(clip_mask, clip_bounds);
-                            Some(clip_mask as &_)
-                        }
-                    };
+                let clip_mask = match physical_bounds
+                    .is_within_strict(&clip_bounds)
+                    || covers(clip_bounds, clip_mask)
+                {
+                    true => None,
+                    false => {
+                        adjust_clip_mask(clip_mask, clip_bounds);
+                        Some(clip_mask as &_)
+                    }
+                };
 
                 self.text_pipeline.draw_editor(
                     editor,
@@ -457,14 +497,16 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask =
-                    match physical_bounds.is_within_strict(&clip_bounds) {
-                        true => None,
-                        false => {
-                            adjust_clip_mask(clip_mask, clip_bounds);
-                            Some(clip_mask as &_)
-                        }
-                    };
+                let clip_mask = match physical_bounds
+                    .is_within_strict(&clip_bounds)
+                    || covers(clip_bounds, clip_mask)
+                {
+                    true => None,
+                    false => {
+                        adjust_clip_mask(clip_mask, clip_bounds);
+                        Some(clip_mask as &_)
+                    }
+                };
 
                 self.text_pipeline.draw_cached(
                     content,
@@ -504,8 +546,9 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let clip_mask = (!physical_bounds.is_within(&clip_bounds)
+                    && !covers(clip_bounds, clip_mask))
+                .then_some(clip_mask as &_);
 
                 self.text_pipeline.draw_raw(
                     &buffer,
@@ -544,8 +587,9 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let clip_mask = (!physical_bounds.is_within(&clip_bounds)
+                    && !covers(clip_bounds, clip_mask))
+                .then_some(clip_mask as &_);
 
                 pixels.fill_path(
                     path,
@@ -575,8 +619,9 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let clip_mask = (!physical_bounds.is_within(&clip_bounds)
+                    && !covers(clip_bounds, clip_mask))
+                .then_some(clip_mask as &_);
 
                 pixels.stroke_path(
                     path,
@@ -606,8 +651,9 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&_clip_bounds))
-                    .then_some(_clip_mask as &_);
+                let clip_mask = (!physical_bounds.is_within(&_clip_bounds)
+                    && !covers(_clip_bounds, _clip_mask))
+                .then_some(_clip_mask as &_);
 
                 let center = physical_bounds.center();
                 let radians = f32::from(image.rotation);
@@ -637,8 +683,9 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&_clip_bounds))
-                    .then_some(_clip_mask as &_);
+                let clip_mask = (!physical_bounds.is_within(&_clip_bounds)
+                    && !covers(_clip_bounds, _clip_mask))
+                .then_some(_clip_mask as &_);
 
                 let center = physical_bounds.center();
                 let radians = f32::from(svg.rotation);
@@ -732,33 +779,13 @@ fn fill_rounded_rectangle(
         return false;
     }
 
-    // The clip mask is `clip_bounds` rasterized without anti-aliasing: the
-    // pixels whose centres it holds. Cutting the straight bands to those
-    // pixels instead of masking them gives the same pixels, and lets an
-    // opaque band be filled as a plain run of stores rather than blended
-    // through the mask one pixel at a time.
-    let clip = clip_mask.map(|_| {
-        let snap = |at: f32| (at - 0.5).ceil();
-        (
-            snap(clip_bounds.x),
-            snap(clip_bounds.y),
-            snap(clip_bounds.x + clip_bounds.width),
-            snap(clip_bounds.y + clip_bounds.height),
-        )
-    });
+    // Cutting the straight bands to the pixels the clip mask holds, instead
+    // of masking them, gives the same pixels, and lets an opaque band be
+    // filled as a plain run of stores rather than blended through the mask
+    // one pixel at a time.
+    let clip = clip_mask.map(|_| clip_lines(clip_bounds));
     let mut rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
-        let (x0, y0, x1, y1) = match clip {
-            Some((left, top, right, bottom)) => {
-                (x0.max(left), y0.max(top), x1.min(right), y1.min(bottom))
-            }
-            None => (x0, y0, x1, y1),
-        };
-        if x0 < x1
-            && y0 < y1
-            && let Some(rect) = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1)
-        {
-            pixels.fill_rect(rect, paint, Transform::identity(), None);
-        }
+        fill_band(pixels, paint, clip, x0, y0, x1, y1);
     };
 
     if top_left == 0.0
@@ -919,6 +946,265 @@ fn fill_rounded_rectangle(
     }
 
     true
+}
+
+/// Fills the border of a rounded rectangle, given in physical pixels, the
+/// way [`fill_rounded_rectangle`] fills its background: straight bands cut
+/// on whole-pixel lines, filled as rectangles, and four corner pieces, which
+/// alone go through the path rasterizer.
+///
+/// The border is the ring between the outline, with `outer` radii, and the
+/// outline inset by `width`, with `inner` radii: what stroking the outline
+/// inset by half the width would cover.
+///
+/// Keeping every curve in a small piece of its own also keeps a frame drawn
+/// in parts identical to one drawn whole. tiny-skia subdivides the curves of
+/// a path differently when the path crosses the edge of the pixmap, so a
+/// border stroked as one path would shade its corners differently whenever a
+/// damage region cut it anywhere.
+///
+/// Returns `false`, having drawn nothing, when there is no straight band
+/// between the corners on some side; the caller then strokes the outline.
+fn fill_rounded_border(
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    bounds: Rectangle,
+    outer: [f32; 4],
+    inner: [f32; 4],
+    width: f32,
+    paint: &tiny_skia::Paint<'_>,
+    clip_mask: Option<&tiny_skia::Mask>,
+    clip_bounds: Rectangle,
+) -> bool {
+    let (left, top) = (bounds.x, bounds.y);
+    let (right, bottom) = (bounds.x + bounds.width, bounds.y + bounds.height);
+    let [top_left, top_right, bottom_right, bottom_left] = outer;
+    let [
+        inner_top_left,
+        inner_top_right,
+        inner_bottom_right,
+        inner_bottom_left,
+    ] = inner;
+
+    if !(width > 0.0
+        && bounds.width > 2.0 * width
+        && bounds.height > 2.0 * width)
+    {
+        return false;
+    }
+
+    // The bands lie between these whole-pixel lines.
+    let inner_left = (left + top_left.max(bottom_left).max(width)).ceil();
+    let inner_right = (right - top_right.max(bottom_right).max(width)).floor();
+    let inner_top = (top + top_left.max(top_right).max(width)).ceil();
+    let inner_bottom =
+        (bottom - bottom_left.max(bottom_right).max(width)).floor();
+
+    if inner_left >= inner_right || inner_top >= inner_bottom {
+        return false;
+    }
+
+    let clip = clip_mask.map(|_| clip_lines(clip_bounds));
+    let mut rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        fill_band(pixels, paint, clip, x0, y0, x1, y1);
+    };
+
+    rect(inner_left, top, inner_right, top + width);
+    rect(inner_left, bottom - width, inner_right, bottom);
+    rect(left, inner_top, left + width, inner_bottom);
+    rect(right - width, inner_top, right, inner_bottom);
+
+    // Each corner piece is the corner of the outline, less the corner of the
+    // inset outline: two clockwise contours, filled even-odd.
+    let contour = |builder: &mut tiny_skia::PathBuilder,
+                       start: (f32, f32),
+                       (x_from, y_from): (f32, f32),
+                       (x_to, y_to): (f32, f32),
+                       radius: f32,
+                       end: [(f32, f32); 2]| {
+        builder.move_to(start.0, start.1);
+        maybe_line_to(builder, x_from, y_from);
+        if radius > 0.0 {
+            arc_to(builder, x_from, y_from, x_to, y_to, radius);
+        } else {
+            maybe_line_to(builder, x_to, y_to);
+        }
+        for (x, y) in end {
+            maybe_line_to(builder, x, y);
+        }
+        builder.close();
+    };
+
+    let (in_left, in_top) = (left + width, top + width);
+    let (in_right, in_bottom) = (right - width, bottom - width);
+    let mut pieces = Vec::with_capacity(4);
+
+    for corner in 0..4 {
+        let mut builder = tiny_skia::PathBuilder::new();
+
+        match corner {
+            0 => {
+                let (r, ri) = (top_left, inner_top_left);
+                contour(
+                    &mut builder,
+                    (left, inner_top),
+                    (left, top + r),
+                    (left + r, top),
+                    r,
+                    [(inner_left, top), (inner_left, inner_top)],
+                );
+                contour(
+                    &mut builder,
+                    (in_left, inner_top),
+                    (in_left, in_top + ri),
+                    (in_left + ri, in_top),
+                    ri,
+                    [(inner_left, in_top), (inner_left, inner_top)],
+                );
+            }
+            1 => {
+                let (r, ri) = (top_right, inner_top_right);
+                contour(
+                    &mut builder,
+                    (inner_right, top),
+                    (right - r, top),
+                    (right, top + r),
+                    r,
+                    [(right, inner_top), (inner_right, inner_top)],
+                );
+                contour(
+                    &mut builder,
+                    (inner_right, in_top),
+                    (in_right - ri, in_top),
+                    (in_right, in_top + ri),
+                    ri,
+                    [(in_right, inner_top), (inner_right, inner_top)],
+                );
+            }
+            2 => {
+                let (r, ri) = (bottom_right, inner_bottom_right);
+                contour(
+                    &mut builder,
+                    (right, inner_bottom),
+                    (right, bottom - r),
+                    (right - r, bottom),
+                    r,
+                    [(inner_right, bottom), (inner_right, inner_bottom)],
+                );
+                contour(
+                    &mut builder,
+                    (in_right, inner_bottom),
+                    (in_right, in_bottom - ri),
+                    (in_right - ri, in_bottom),
+                    ri,
+                    [(inner_right, in_bottom), (inner_right, inner_bottom)],
+                );
+            }
+            _ => {
+                let (r, ri) = (bottom_left, inner_bottom_left);
+                contour(
+                    &mut builder,
+                    (inner_left, bottom),
+                    (left + r, bottom),
+                    (left, bottom - r),
+                    r,
+                    [(left, inner_bottom), (inner_left, inner_bottom)],
+                );
+                contour(
+                    &mut builder,
+                    (inner_left, in_bottom),
+                    (in_left + ri, in_bottom),
+                    (in_left, in_bottom - ri),
+                    ri,
+                    [(in_left, inner_bottom), (inner_left, inner_bottom)],
+                );
+            }
+        }
+
+        if let Some(path) = builder.finish() {
+            pieces.push(path);
+        }
+    }
+
+    for path in &pieces {
+        pixels.fill_path(
+            path,
+            paint,
+            tiny_skia::FillRule::EvenOdd,
+            Transform::identity(),
+            clip_mask,
+        );
+    }
+
+    true
+}
+
+/// The pixels a rectangular clip mask for `clip_bounds` holds, as whole-pixel
+/// lines: the mask is `clip_bounds` rasterized without anti-aliasing, which
+/// keeps the pixels whose centres it holds.
+fn clip_lines(clip_bounds: Rectangle) -> (f32, f32, f32, f32) {
+    let snap = |at: f32| (at - 0.5).ceil();
+
+    (
+        snap(clip_bounds.x),
+        snap(clip_bounds.y),
+        snap(clip_bounds.x + clip_bounds.width),
+        snap(clip_bounds.y + clip_bounds.height),
+    )
+}
+
+/// Fills a rectangle, cut to `clip` geometrically rather than through a
+/// mask, so an opaque band is a plain run of stores.
+///
+/// The rectangle is filled as up to nine pieces split on whole-pixel lines:
+/// its fractional edges and corners, at most a pixel thick, and its whole
+/// pixels. tiny-skia shades a rectangle one pixel thick slightly differently
+/// from the edge of a thicker one, so a band cut by the edge of the pixmap
+/// would come out a shade off where it was cut. Split this way, every piece
+/// keeps its shape however a damage region cuts it.
+fn fill_band(
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    paint: &tiny_skia::Paint<'_>,
+    clip: Option<(f32, f32, f32, f32)>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) {
+    let (x0, y0, x1, y1) = match clip {
+        Some((left, top, right, bottom)) => {
+            (x0.max(left), y0.max(top), x1.min(right), y1.min(bottom))
+        }
+        None => (x0, y0, x1, y1),
+    };
+
+    if !(x0 < x1 && y0 < y1) {
+        return;
+    }
+
+    let lines = |from: f32, to: f32| {
+        let (inner_from, inner_to) = (from.ceil(), to.floor());
+
+        if inner_from < inner_to {
+            [from, inner_from, inner_to, to]
+        } else {
+            // Within one pixel, or across a single pixel line.
+            let middle = inner_from.min(to);
+            [from, middle, middle, to]
+        }
+    };
+
+    let xs = lines(x0, x1);
+    let ys = lines(y0, y1);
+
+    for (top, bottom) in ys.into_iter().zip(ys.into_iter().skip(1)) {
+        for (left, right) in xs.into_iter().zip(xs.into_iter().skip(1)) {
+            if let Some(rect) =
+                tiny_skia::Rect::from_ltrb(left, top, right, bottom)
+            {
+                pixels.fill_rect(rect, paint, Transform::identity(), None);
+            }
+        }
+    }
 }
 
 fn rounded_rectangle(
@@ -1087,6 +1373,17 @@ fn rounded_box_sdf(
     let y = (to_center.y.abs() - size.height() + radius).max(0.0);
 
     (x.powf(2.0) + y.powf(2.0)).sqrt() - radius
+}
+
+/// Whether `clip_bounds` holds the whole pixmap that `clip_mask` was made for.
+/// The pixmap's own edges clip a draw to it, so no mask is needed; and drawing
+/// without one blends the same pixels a full frame does, where a mask would
+/// round some of them differently.
+pub fn covers(clip_bounds: Rectangle, clip_mask: &tiny_skia::Mask) -> bool {
+    clip_bounds.x <= 0.0
+        && clip_bounds.y <= 0.0
+        && clip_bounds.x + clip_bounds.width >= clip_mask.width() as f32
+        && clip_bounds.y + clip_bounds.height >= clip_mask.height() as f32
 }
 
 pub fn adjust_clip_mask(clip_mask: &mut tiny_skia::Mask, bounds: Rectangle) {
