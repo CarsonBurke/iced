@@ -139,6 +139,45 @@ pub fn from_damage(
     regions
 }
 
+/// Replaces every two of `regions` that overlap with the smallest rectangle
+/// holding both, until none overlap. Returns whether it merged any.
+pub fn merge_overlapping(regions: &mut Vec<Rectangle<u32>>) -> bool {
+    let overlap = |a: &Rectangle<u32>, b: &Rectangle<u32>| {
+        a.x < b.x + b.width
+            && b.x < a.x + a.width
+            && a.y < b.y + b.height
+            && b.y < a.y + a.height
+    };
+    let mut merged = false;
+    let mut i = 0;
+
+    while i < regions.len() {
+        let Some(j) =
+            (i + 1..regions.len()).find(|&j| overlap(&regions[i], &regions[j]))
+        else {
+            i += 1;
+            continue;
+        };
+
+        let (a, b) = (regions[i], regions.swap_remove(j));
+        let (left, top) = (a.x.min(b.x), a.y.min(b.y));
+        let right = (a.x + a.width).max(b.x + b.width);
+        let bottom = (a.y + a.height).max(b.y + b.height);
+
+        regions[i] = Rectangle {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        };
+        merged = true;
+        // The grown region may now overlap one already passed.
+        i = 0;
+    }
+
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +215,31 @@ mod tests {
         assert!(disjoint(&regions));
         let area: u32 = regions.iter().map(|r| r.width * r.height).sum();
         assert_eq!(area, 50 * 50 * 2 - 30 * 30 + 10 * 10);
+    }
+
+    #[test]
+    fn merges_regions_until_none_overlap() {
+        let region = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        // A chain: each merge grows a region into the next one. The last
+        // stays apart.
+        let mut regions = vec![
+            region(0, 0, 10, 10),
+            region(60, 0, 10, 30),
+            region(5, 5, 10, 20),
+            region(14, 20, 50, 5),
+            region(100, 100, 5, 5),
+        ];
+
+        assert!(merge_overlapping(&mut regions));
+        assert!(disjoint(&regions));
+        regions.sort_by_key(|region| region.x);
+        assert_eq!(regions, vec![region(0, 0, 70, 30), region(100, 100, 5, 5)]);
+        assert!(!merge_overlapping(&mut regions));
     }
 
     #[test]

@@ -91,10 +91,24 @@ impl Renderer {
 
         self.layers.flush();
 
-        for region in region::from_damage(damage, scale_factor, width, height) {
-            let region =
-                self.enclose_curves(region, scale_factor, width, height);
+        let mut regions =
+            region::from_damage(damage, scale_factor, width, height);
 
+        // Growing a region to hold the curves it cuts can make it overlap
+        // another, which would then be repainted once for each: merge them,
+        // and hold whatever the merged region cuts in turn.
+        loop {
+            for region in &mut regions {
+                *region =
+                    self.enclose_curves(*region, scale_factor, width, height);
+            }
+
+            if !region::merge_overlapping(&mut regions) {
+                break;
+            }
+        }
+
+        for region in regions {
             if region.width == width && region.height == height {
                 self.draw_region(
                     pixels,
@@ -179,14 +193,20 @@ impl Renderer {
             for layer in self.layers.iter() {
                 for (quad, background) in &layer.quads {
                     let quad_bounds = quad.bounds * scale_factor;
+                    let outline = quad_bounds.expand(1.0);
 
-                    if !quad_bounds.intersects(&bounds) {
+                    // The outline, not the quad: its anti-aliased fringe
+                    // shades the pixel beyond each edge.
+                    if !outline.intersects(&bounds) {
                         continue;
                     }
 
+                    // `draw_quad` clamps every radius to half the shorter
+                    // side, so a larger one curves no further.
                     let largest = <[f32; 4]>::from(quad.border.radius)
                         .into_iter()
-                        .fold(0.0, f32::max);
+                        .fold(0.0, f32::max)
+                        .min(quad.bounds.width.min(quad.bounds.height) / 2.0);
 
                     if largest <= 0.0 {
                         continue;
@@ -197,32 +217,62 @@ impl Renderer {
                     // pixel grid.
                     let reach =
                         (largest + quad.border.width) * scale_factor + 2.0;
-                    let outline = quad_bounds.expand(1.0);
+                    let (right, bottom) =
+                        (outline.x + outline.width, outline.y + outline.height);
 
-                    // A shape with no straight run between its corners, or
-                    // a gradient, is drawn as one path.
-                    if 2.0 * reach >= outline.width.min(outline.height)
+                    // Which sides have a straight run between their corners,
+                    // as `fill_rounded_rectangle` cuts them.
+                    let rows = 2.0 * reach < outline.height;
+                    let columns = 2.0 * reach < outline.width;
+
+                    // A border, unless there is a straight band on every
+                    // side, and a gradient are drawn as one path; so is a
+                    // shape with no straight run at all, like a circle.
+                    if !(rows || columns)
+                        || (!(rows && columns) && quad.border.width > 0.0)
                         || matches!(background, Background::Gradient(_))
                     {
                         enclose(outline);
                         continue;
                     }
 
-                    let (right, bottom) =
-                        (outline.x + outline.width, outline.y + outline.height);
-
-                    for (x, y) in [
-                        (outline.x, outline.y),
-                        (right - reach, outline.y),
-                        (right - reach, bottom - reach),
-                        (outline.x, bottom - reach),
-                    ] {
-                        enclose(Rectangle {
-                            x,
-                            y,
-                            width: reach,
-                            height: reach,
-                        });
+                    if rows && columns {
+                        for (x, y) in [
+                            (outline.x, outline.y),
+                            (right - reach, outline.y),
+                            (right - reach, bottom - reach),
+                            (outline.x, bottom - reach),
+                        ] {
+                            enclose(Rectangle {
+                                x,
+                                y,
+                                width: reach,
+                                height: reach,
+                            });
+                        }
+                    } else if rows {
+                        // A pill standing up, like a scrollbar thumb: only
+                        // its two round caps are paths. Holding the whole
+                        // outline instead would make any damage beside a
+                        // tall thumb repaint the full height of the surface.
+                        for y in [outline.y, bottom - reach] {
+                            enclose(Rectangle {
+                                x: outline.x,
+                                y,
+                                width: outline.width,
+                                height: reach,
+                            });
+                        }
+                    } else {
+                        // A pill lying down, like a meter.
+                        for x in [outline.x, right - reach] {
+                            enclose(Rectangle {
+                                x,
+                                y: outline.y,
+                                width: reach,
+                                height: outline.height,
+                            });
+                        }
                     }
                 }
 
@@ -706,6 +756,18 @@ mod tests {
 
         renderer.end_layer();
 
+        // A scrollbar thumb: a pill standing up, in a layer of its own.
+        renderer.start_layer(bounds);
+        renderer.fill_quad(
+            quad(
+                Rectangle::new(Point::new(166.4, 6.3), Size::new(6.0, 110.7)),
+                3.0,
+                0.0,
+            ),
+            Color::from_rgba(0.8, 0.8, 0.9, 0.6),
+        );
+        renderer.end_layer();
+
         for row in 0..5 {
             renderer.fill_text(
                 core::Text {
@@ -728,13 +790,209 @@ mod tests {
     }
 
     #[test]
+    fn a_region_beside_a_pill_holds_only_its_caps() {
+        let scale = 1.25;
+        let size = Size::new(225, 163);
+        let mut renderer = Renderer::new(Font::default(), Pixels(16.0));
+        scene(&mut renderer, Rectangle::with_size(Size::new(180.0, 130.0)));
+        renderer.layers.flush();
+
+        // A strip across the straight middle of the thumb, as a divider
+        // repainted under it would damage, cuts no curve.
+        let strip = Rectangle {
+            x: 195,
+            y: 70,
+            width: 30,
+            height: 4,
+        };
+
+        assert_eq!(
+            renderer.enclose_curves(strip, scale, size.width, size.height),
+            strip
+        );
+
+        // One touching the top cap holds all of it, and nothing past it.
+        let top = Rectangle {
+            x: 200,
+            y: 9,
+            width: 10,
+            height: 2,
+        };
+        let enclosed =
+            renderer.enclose_curves(top, scale, size.width, size.height);
+
+        assert!(enclosed.y <= 7 && enclosed.y + enclosed.height < 30);
+    }
+
+    #[test]
     fn regions_draw_the_same_pixels_as_a_full_frame() {
+        let damage: Vec<Rectangle> = (0..8)
+            .flat_map(|y| {
+                (0..6).map(move |x| {
+                    Rectangle::new(
+                        Point::new(x as f32 * 30.0, y as f32 * 17.0),
+                        Size::new(13.0, 7.0),
+                    )
+                })
+            })
+            // Across the thumb's straight middle, and into each of its caps.
+            .chain([
+                Rectangle::new(Point::new(163.0, 52.0), Size::new(12.0, 5.0)),
+                Rectangle::new(Point::new(168.0, 4.0), Size::new(9.0, 4.0)),
+                Rectangle::new(Point::new(160.0, 114.0), Size::new(9.0, 5.0)),
+            ])
+            .collect();
+
         for scale in [1.0, 1.25, 2.0] {
-            regions_match_full_frame(scale);
+            assert_regions_match(scale, scene, &damage, "scene");
         }
     }
 
-    fn regions_match_full_frame(scale: f64) {
+    /// A tiny xorshift, so the scenes below are the same on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn coin(&mut self) -> bool {
+            self.next() % 2 == 0
+        }
+
+        /// A value in `low..high` on a 1/16 grid. Positions a whole number
+        /// of pixels apart then round alike in a region and in the full
+        /// frame; arbitrary floats would not, by a level in the odd
+        /// anti-aliased pixel, which is no fault of the damage tracking.
+        fn range(&mut self, low: f32, high: f32) -> f32 {
+            let unit = (self.next() % 10_000) as f32 / 10_000.0;
+
+            ((low + unit * (high - low)) * 16.0).round() / 16.0
+        }
+    }
+
+    /// Rounded quads of every shape `fill_rounded_rectangle` cuts
+    /// differently: pills either way up, cards, uneven corners, radii too
+    /// large for their quad, with and without borders and clipping layers.
+    /// They stay inside the surface: tiny-skia cuts a curve that crosses the
+    /// pixmap's own edge slightly differently at another offset.
+    fn random_scene(renderer: &mut Renderer, bounds: Rectangle, seed: u64) {
+        renderer.reset(bounds);
+
+        let mut rng = Rng(seed * 2_654_435_761 + 1);
+
+        for _ in 0..1 + rng.next() % 4 {
+            let (thin, long) = (rng.range(2.0, 14.0), rng.range(10.0, 110.0));
+            let (width, height) = if rng.coin() {
+                (thin, long)
+            } else {
+                (long, thin)
+            };
+            let x = rng.range(0.0, bounds.width - width);
+            let y = rng.range(0.0, bounds.height - height);
+            let radius = match rng.next() % 4 {
+                0 => border::radius(thin / 2.0),
+                1 => border::radius(rng.range(0.5, 40.0)),
+                2 => border::Radius {
+                    top_left: rng.range(0.0, 8.0),
+                    top_right: rng.range(0.0, 8.0),
+                    bottom_right: rng.range(0.0, 8.0),
+                    bottom_left: rng.range(0.0, 8.0),
+                },
+                _ => border::radius(thin / 2.0 - rng.range(0.0, 1.0)),
+            };
+            let border_width = if rng.next() % 3 == 0 {
+                rng.range(0.5, 2.0)
+            } else {
+                0.0
+            };
+            let layered = rng.coin();
+
+            if layered {
+                renderer.start_layer(Rectangle::new(
+                    Point::new(rng.range(0.0, 40.0), rng.range(0.0, 40.0)),
+                    Size::new(rng.range(60.0, 140.0), rng.range(60.0, 90.0)),
+                ));
+            }
+
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle::new(
+                        Point::new(x, y),
+                        Size::new(width, height),
+                    ),
+                    border: Border {
+                        color: Color::from_rgba(0.2, 0.6, 0.9, 0.7),
+                        width: border_width,
+                        radius,
+                    },
+                    shadow: Shadow::default(),
+                    snap: false,
+                },
+                Color::from_rgba(
+                    0.9,
+                    0.8,
+                    0.3,
+                    if rng.coin() { 1.0 } else { 0.6 },
+                ),
+            );
+
+            if layered {
+                renderer.end_layer();
+            }
+        }
+    }
+
+    #[test]
+    fn regions_of_random_scenes_draw_the_same_pixels_as_a_full_frame() {
+        for seed in 0..300 {
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                let mut rng = Rng(seed * 7919 + (scale * 100.0) as u64);
+                // Thin strips, a physical pixel high or wide, and blocks.
+                let damage: Vec<Rectangle> = (0..6)
+                    .map(|_| {
+                        let mut side = || {
+                            if rng.coin() {
+                                1.0 / scale as f32
+                            } else {
+                                rng.range(0.5, 30.0)
+                            }
+                        };
+                        let size = Size::new(side(), side());
+
+                        Rectangle::new(
+                            Point::new(
+                                rng.range(0.0, 180.0 - size.width),
+                                rng.range(0.0, 130.0 - size.height),
+                            ),
+                            size,
+                        )
+                    })
+                    .collect();
+
+                assert_regions_match(
+                    scale,
+                    |renderer, bounds| random_scene(renderer, bounds, seed),
+                    &damage,
+                    &format!("seed {seed}"),
+                );
+            }
+        }
+    }
+
+    /// Draws `scene` whole, then over a scribbled frame repairs `damage`
+    /// one rectangle at a time (each drawn on its own, at its own offset)
+    /// and all at once, and checks every repaired pixel against the whole
+    /// frame.
+    fn assert_regions_match(
+        scale: f64,
+        scene: impl Fn(&mut Renderer, Rectangle),
+        damage: &[Rectangle],
+        name: &str,
+    ) {
         let size = Size::new(
             (180.0 * scale).ceil() as u32,
             (130.0 * scale).ceil() as u32,
@@ -765,30 +1023,17 @@ mod tests {
         let mut full = vec![0; size.width as usize * size.height as usize * 4];
         draw(&[bounds], &mut full);
 
-        // Scribble over the frame, then repair it one small region at a time:
-        // each region is drawn on its own, at its own offset.
         let mut patched = vec![0x5a; full.len()];
-        let damage: Vec<Rectangle> = (0..8)
-            .flat_map(|y| {
-                (0..6).map(move |x| {
-                    Rectangle::new(
-                        Point::new(x as f32 * 30.0, y as f32 * 17.0),
-                        Size::new(13.0, 7.0),
-                    )
-                })
-            })
-            .collect();
 
-        for region in &damage {
+        for region in damage {
             draw(std::slice::from_ref(region), &mut patched);
         }
-        draw(&damage, &mut patched);
+        draw(damage, &mut patched);
 
         // Whatever no region covered is still scribbled over, so compare only
         // the pixels the damage reached.
         let regions =
-            region::from_damage(&damage, scale as f32, size.width, size.height);
-        assert!(regions.len() > 1);
+            region::from_damage(damage, scale as f32, size.width, size.height);
 
         for region in regions {
             for y in region.y..region.y + region.height {
@@ -798,7 +1043,7 @@ mod tests {
                 assert_eq!(
                     full[span.clone()],
                     patched[span],
-                    "row {y} of {region:?} at scale {scale}"
+                    "{name}: row {y} of {region:?} at scale {scale}"
                 );
             }
         }
