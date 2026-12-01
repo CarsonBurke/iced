@@ -113,6 +113,23 @@ pub trait Program: Sized {
         1.0
     }
 
+    /// Returns a key for everything the given window shows, or `None` to
+    /// treat the window as changed after every update.
+    ///
+    /// After an update, a window whose key is the same as before keeps its
+    /// interface as it is: it is not rebuilt, laid out or redrawn until an
+    /// event reaches it. The key must therefore change whenever the
+    /// [`view`](Self::view), [`title`](Self::title), [`theme`](Self::theme),
+    /// [`style`](Self::style) or [`scale_factor`](Self::scale_factor) of the
+    /// window would.
+    fn view_key(
+        &self,
+        _state: &Self::State,
+        _window: window::Id,
+    ) -> Option<u64> {
+        None
+    }
+
     fn presets(&self) -> &[Preset<Self::State, Self::Message>] {
         &[]
     }
@@ -201,6 +218,14 @@ pub fn with_title<P: Program>(
         fn scale_factor(&self, state: &Self::State, window: window::Id) -> f64 {
             self.program.scale_factor(state, window)
         }
+
+        fn view_key(
+            &self,
+            state: &Self::State,
+            window: window::Id,
+        ) -> Option<u64> {
+            self.program.view_key(state, window)
+        }
     }
 
     WithTitle { program, title }
@@ -287,6 +312,14 @@ pub fn with_subscription<P: Program>(
 
         fn scale_factor(&self, state: &Self::State, window: window::Id) -> f64 {
             self.program.scale_factor(state, window)
+        }
+
+        fn view_key(
+            &self,
+            state: &Self::State,
+            window: window::Id,
+        ) -> Option<u64> {
+            self.program.view_key(state, window)
         }
     }
 
@@ -378,6 +411,14 @@ pub fn with_theme<P: Program>(
         fn scale_factor(&self, state: &Self::State, window: window::Id) -> f64 {
             self.program.scale_factor(state, window)
         }
+
+        fn view_key(
+            &self,
+            state: &Self::State,
+            window: window::Id,
+        ) -> Option<u64> {
+            self.program.view_key(state, window)
+        }
     }
 
     WithTheme { program, theme: f }
@@ -464,6 +505,14 @@ pub fn with_style<P: Program>(
 
         fn scale_factor(&self, state: &Self::State, window: window::Id) -> f64 {
             self.program.scale_factor(state, window)
+        }
+
+        fn view_key(
+            &self,
+            state: &Self::State,
+            window: window::Id,
+        ) -> Option<u64> {
+            self.program.view_key(state, window)
         }
     }
 
@@ -552,11 +601,119 @@ pub fn with_scale_factor<P: Program>(
         fn scale_factor(&self, state: &Self::State, window: window::Id) -> f64 {
             (self.scale_factor)(state, window)
         }
+
+        fn view_key(
+            &self,
+            state: &Self::State,
+            window: window::Id,
+        ) -> Option<u64> {
+            self.program.view_key(state, window)
+        }
     }
 
     WithScaleFactor {
         program,
         scale_factor: f,
+    }
+}
+
+/// Decorates a [`Program`] with the given view key function.
+///
+/// See [`Program::view_key`].
+pub fn with_view_key<P: Program>(
+    program: P,
+    f: impl Fn(&P::State, window::Id) -> Option<u64>,
+) -> impl Program<State = P::State, Message = P::Message, Theme = P::Theme> {
+    struct WithViewKey<P, F> {
+        program: P,
+        view_key: F,
+    }
+
+    impl<P: Program, F> Program for WithViewKey<P, F>
+    where
+        F: Fn(&P::State, window::Id) -> Option<u64>,
+    {
+        type State = P::State;
+        type Message = P::Message;
+        type Theme = P::Theme;
+        type Renderer = P::Renderer;
+        type Executor = P::Executor;
+
+        fn title(&self, state: &Self::State, window: window::Id) -> String {
+            self.program.title(state, window)
+        }
+
+        fn name() -> &'static str {
+            P::name()
+        }
+
+        fn settings(&self) -> Settings {
+            self.program.settings()
+        }
+
+        fn window(&self) -> Option<window::Settings> {
+            self.program.window()
+        }
+
+        fn boot(&self) -> (Self::State, Task<Self::Message>) {
+            self.program.boot()
+        }
+
+        fn update(
+            &self,
+            state: &mut Self::State,
+            message: Self::Message,
+        ) -> Task<Self::Message> {
+            self.program.update(state, message)
+        }
+
+        fn view<'a>(
+            &self,
+            state: &'a Self::State,
+            window: window::Id,
+        ) -> Element<'a, Self::Message, Self::Theme, Self::Renderer> {
+            self.program.view(state, window)
+        }
+
+        fn subscription(
+            &self,
+            state: &Self::State,
+        ) -> Subscription<Self::Message> {
+            self.program.subscription(state)
+        }
+
+        fn theme(
+            &self,
+            state: &Self::State,
+            window: window::Id,
+        ) -> Option<Self::Theme> {
+            self.program.theme(state, window)
+        }
+
+        fn style(
+            &self,
+            state: &Self::State,
+            theme: &Self::Theme,
+        ) -> theme::Style {
+            self.program.style(state, theme)
+        }
+
+        fn scale_factor(&self, state: &Self::State, window: window::Id) -> f64 {
+            self.program.scale_factor(state, window)
+        }
+
+        fn view_key(
+            &self,
+            state: &Self::State,
+            window: window::Id,
+        ) -> Option<u64> {
+            (self.view_key)(state, window)
+        }
+    }
+
+    WithViewKey {
+        program,
+        view_key: f,
     }
 }
 
@@ -643,6 +800,14 @@ pub fn with_executor<P: Program, E: Executor>(
         fn scale_factor(&self, state: &Self::State, window: window::Id) -> f64 {
             self.program.scale_factor(state, window)
         }
+
+        fn view_key(
+            &self,
+            state: &Self::State,
+            window: window::Id,
+        ) -> Option<u64> {
+            self.program.view_key(state, window)
+        }
     }
 
     WithExecutor {
@@ -712,5 +877,12 @@ impl<P: Program> Instance<P> {
     /// Returns the current scale factor of the [`Instance`].
     pub fn scale_factor(&self, window: window::Id) -> f64 {
         self.program.scale_factor(&self.state, window)
+    }
+
+    /// Returns the view key of the given window.
+    ///
+    /// See [`Program::view_key`].
+    pub fn view_key(&self, window: window::Id) -> Option<u64> {
+        self.program.view_key(&self.state, window)
     }
 }
