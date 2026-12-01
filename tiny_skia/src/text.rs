@@ -194,12 +194,20 @@ fn draw(
 
     let mut swash = cosmic_text::SwashCache::new();
 
+    // Glyphs are placed relative to the whole pixel below `position`, so a
+    // text lands on the same pixels whatever whole-pixel translation it is
+    // drawn with, as when a frame is drawn in regions. Placing them relative
+    // to the origin instead rounds negative coordinates the other way.
+    let (origin_x, origin_y) = (position.x.floor(), position.y.floor());
+
     for run in buffer.layout_runs() {
         for glyph in run.glyphs {
-            let physical_glyph = glyph.physical(
-                (position.x, position.y),
+            let mut physical_glyph = glyph.physical(
+                (position.x - origin_x, position.y - origin_y),
                 transformation.scale_factor(),
             );
+            physical_glyph.x += origin_x as i32;
+            physical_glyph.y += origin_y as i32;
 
             if let Some((buffer, placement)) = glyph_cache.allocate(
                 physical_glyph.cache_key,
@@ -220,19 +228,60 @@ fn draw(
                         .map(|c| c.a() as f32 / 255.0)
                         .unwrap_or(1.0);
 
-                pixels.draw_pixmap(
-                    physical_glyph.x + placement.left,
-                    physical_glyph.y - placement.top
-                        + (run.line_y * transformation.scale_factor()).round()
-                            as i32,
-                    pixmap,
-                    &tiny_skia::PixmapPaint {
-                        opacity,
-                        ..tiny_skia::PixmapPaint::default()
-                    },
-                    tiny_skia::Transform::identity(),
-                    clip_mask,
-                );
+                let x = physical_glyph.x + placement.left;
+                let y = physical_glyph.y - placement.top
+                    + (run.line_y * transformation.scale_factor()).round()
+                        as i32;
+
+                let paint = tiny_skia::PixmapPaint {
+                    opacity,
+                    ..tiny_skia::PixmapPaint::default()
+                };
+
+                // tiny-skia samples a pixmap that crosses an edge of its
+                // target slightly differently, so a glyph is cropped to the
+                // target first to look the same wherever the target ends.
+                let Some(glyph) = tiny_skia::IntRect::from_xywh(
+                    x,
+                    y,
+                    placement.width,
+                    placement.height,
+                ) else {
+                    continue;
+                };
+
+                let Some(visible) = tiny_skia::IntRect::from_xywh(
+                    0,
+                    0,
+                    pixels.width(),
+                    pixels.height(),
+                )
+                .and_then(|target| glyph.intersect(&target)) else {
+                    continue;
+                };
+
+                if visible == glyph {
+                    pixels.draw_pixmap(
+                        x,
+                        y,
+                        pixmap,
+                        &paint,
+                        tiny_skia::Transform::identity(),
+                        clip_mask,
+                    );
+                } else if let Some(cropped) = visible
+                    .translate(-x, -y)
+                    .and_then(|part| pixmap.clone_rect(part))
+                {
+                    pixels.draw_pixmap(
+                        visible.x(),
+                        visible.y(),
+                        cropped.as_ref(),
+                        &paint,
+                        tiny_skia::Transform::identity(),
+                        clip_mask,
+                    );
+                }
             }
         }
     }
