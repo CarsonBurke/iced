@@ -969,7 +969,7 @@ fn fill_rounded_rectangle(
             paint,
             tiny_skia::FillRule::Winding,
             Transform::identity(),
-            clip_mask,
+            piece_mask(path, clip, clip_mask),
         );
     }
 
@@ -1174,11 +1174,35 @@ fn fill_rounded_border(
             paint,
             tiny_skia::FillRule::EvenOdd,
             Transform::identity(),
-            clip_mask,
+            piece_mask(path, clip, clip_mask),
         );
     }
 
     true
+}
+
+/// The clip mask a curved piece is filled through: none when the piece lies
+/// wholly inside the clip, `clip_mask` otherwise.
+///
+/// tiny-skia shades through a mask with a different pipeline, a level off
+/// here and there. Whether a layer's mask is in use depends on whether the
+/// layer covers the pixmap, which differs between a full frame and a damage
+/// region; whether a piece lies inside the clip does not, so deciding by the
+/// piece shades it alike in both.
+fn piece_mask<'a>(
+    path: &tiny_skia::Path,
+    clip: Option<(f32, f32, f32, f32)>,
+    clip_mask: Option<&'a tiny_skia::Mask>,
+) -> Option<&'a tiny_skia::Mask> {
+    let (left, top, right, bottom) = clip?;
+    let bounds = path.bounds();
+
+    let inside = bounds.left() - 1.0 >= left
+        && bounds.top() - 1.0 >= top
+        && bounds.right() + 1.0 <= right
+        && bounds.bottom() + 1.0 <= bottom;
+
+    if inside { None } else { clip_mask }
 }
 
 /// Whether a shape within `bounds` may shade any pixel of a pixmap of `size`.
