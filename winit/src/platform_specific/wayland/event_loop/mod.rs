@@ -281,6 +281,15 @@ impl SctkEventLoop {
                             log::info!("Calloop channel closed.");
                         }
                     }
+                    // A layer surface's anchor, margin, exclusive zone, input zone,
+                    // layer or keyboard interactivity is double-buffered state.
+                    // Commit it now: left for the next frame, it could wait
+                    // indefinitely on a surface with nothing to redraw, and a
+                    // request sent after it, such as a popup's grab, would
+                    // reach the compositor before it took effect.
+                    for (_, surface) in state.to_commit.drain() {
+                        surface.commit();
+                    }
                 })
                 .unwrap();
                 let wayland_source =
