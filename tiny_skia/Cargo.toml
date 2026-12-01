@@ -19,7 +19,13 @@ image = ["iced_graphics/image"]
 svg = ["iced_graphics/svg", "resvg"]
 geometry = ["iced_graphics/geometry"]
 x11 = ["softbuffer/x11", "softbuffer/x11-dlopen"]
-wayland = ["softbuffer/wayland", "softbuffer/wayland-dlopen"]
+wayland = [
+    "softbuffer/wayland",
+    "softbuffer/wayland-dlopen",
+    "dep:raw-window-handle",
+    "dep:wayland-backend",
+    "dep:wayland-client",
+]
 
 [dependencies]
 iced_debug.workspace = true
@@ -35,3 +41,10 @@ tiny-skia.workspace = true
 
 resvg.workspace = true
 resvg.optional = true
+
+# Commits a surface without a new buffer when a frame is skipped; see
+# `window::compositor::Committer`.
+[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))'.dependencies]
+raw-window-handle = { workspace = true, optional = true }
+wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
+wayland-client = { workspace = true, optional = true }

@@ -3,6 +3,7 @@ use crate::graphics::compositor::{self, Information};
 use crate::graphics::damage;
 use crate::graphics::error::{self, Error};
 use crate::graphics::{self, Shell, Viewport};
+use crate::window::commit::Committer;
 use crate::{Layer, Renderer, Settings, region};
 
 use std::collections::VecDeque;
@@ -14,6 +15,9 @@ pub struct Compositor {
 }
 
 pub struct Surface {
+    /// Declared before `window`, so it is dropped before the window it
+    /// points into.
+    committer: Committer,
     window: softbuffer::Surface<
         Box<dyn compositor::Display>,
         Box<dyn compositor::Window>,
@@ -68,6 +72,7 @@ impl crate::graphics::Compositor for Compositor {
         .expect("Create softbuffer surface for window");
 
         let mut surface = Surface {
+            committer: Committer::default(),
             window,
             clip_mask: tiny_skia::Mask::new(1, 1).expect("Create clip mask"),
             layer_stack: VecDeque::new(),
@@ -172,9 +177,13 @@ pub fn present(
         .map(|last_layers| diff(last_layers, renderer.layers()));
 
     if changes.as_ref().is_some_and(Vec::is_empty) {
-        // Nothing on screen would change: don't draw or commit at all. A
-        // commit would make the compositor re-upload and re-composite an
-        // identical surface.
+        // Nothing on screen would change: don't draw or attach a buffer, which
+        // would make the compositor re-upload and re-composite an identical
+        // surface. Commit the surface alone, so the frame callback the shell
+        // asked for with this redraw still comes and the next redraw is not
+        // held back for good.
+        surface.committer.commit(surface.window.window().as_ref());
+
         return Ok(());
     }
 
