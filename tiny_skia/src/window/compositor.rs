@@ -158,6 +158,29 @@ pub fn present(
     background_color: Color,
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
+    let result = draw(
+        renderer,
+        surface,
+        viewport,
+        background_color,
+        on_pre_present,
+    );
+    if result.is_err() {
+        // The shell asked for a frame callback with this redraw and holds the
+        // next one until it comes, so a failed present still commits; the
+        // retry after the surface is recreated would otherwise never run.
+        surface.committer.commit(surface.window.window().as_ref());
+    }
+    result
+}
+
+fn draw(
+    renderer: &mut Renderer,
+    surface: &mut Surface,
+    viewport: &Viewport,
+    background_color: Color,
+    on_pre_present: impl FnOnce(),
+) -> Result<(), compositor::SurfaceError> {
     let physical_size = viewport.physical_size();
 
     let diff = |last_layers: &[Layer], layers: &[Layer]| {
