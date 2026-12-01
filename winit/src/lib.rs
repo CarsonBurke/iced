@@ -797,6 +797,9 @@ async fn run_instance<P>(
 
     let mut ui_caches = FxHashMap::default();
     let mut user_interfaces = ManuallyDrop::new(FxHashMap::default());
+    // The caches of the windows an update left unchanged, which are built
+    // only once something reaches them.
+    let mut deferred = FxHashMap::default();
     let mut clipboard = Clipboard::unconnected();
     let mut cur_dnd_surface: Option<window::Id> = None;
 
@@ -844,9 +847,27 @@ async fn run_instance<P>(
     log::info!("System theme: {system_theme:?}");
 
     macro_rules! run_action {
-        ($action:expr) => {
+        ($action:expr) => {{
+            let action = $action;
+
+            // These act on every interface.
+            if matches!(
+                action,
+                Action::Widget(_)
+                    | Action::Reload
+                    | Action::Window(runtime::window::Action::RelayoutAll)
+            ) {
+                build_deferred(
+                    &program,
+                    &mut window_manager,
+                    &mut user_interfaces,
+                    &mut deferred,
+                    &mut clipboard,
+                );
+            }
+
             run_action(
-                $action,
+                action,
                 &program,
                 &mut runtime,
                 &mut compositor,
@@ -864,7 +885,7 @@ async fn run_instance<P>(
                 &mut dnd_surface_id,
                 is_daemon,
             )
-        };
+        }};
     }
 
     'next_event: loop {
@@ -1085,6 +1106,15 @@ async fn run_instance<P>(
                     continue;
                 }
 
+                build_deferred_window(
+                    &program,
+                    id,
+                    window,
+                    &mut user_interfaces,
+                    &mut deferred,
+                    &mut clipboard,
+                );
+
                 // Window was resized between redraws
                 if window.surface_version != window.state.surface_version() {
                     let ui = user_interfaces
@@ -1147,6 +1177,8 @@ async fn run_instance<P>(
                     redraw_count += 1;
 
                     if !messages.is_empty() {
+                        let keys = view_keys(&program, &window_manager);
+
                         let caches: FxHashMap<_, _> =
                             ManuallyDrop::into_inner(user_interfaces)
                                 .into_iter()
@@ -1159,10 +1191,12 @@ async fn run_instance<P>(
                             update(&mut program, &mut runtime, &mut messages);
 
                         user_interfaces =
-                            ManuallyDrop::new(build_user_interfaces(
+                            ManuallyDrop::new(rebuild_user_interfaces(
                                 &program,
                                 &mut window_manager,
                                 caches,
+                                &mut deferred,
+                                &keys,
                                 &mut clipboard,
                             ));
 
@@ -1178,8 +1212,11 @@ async fn run_instance<P>(
                         }
 
                         for (window_id, window) in window_manager.iter_mut() {
-                            // We are already redrawing this window
-                            if window_id == id {
+                            // We are already redrawing this window, and the
+                            // update left the deferred ones as they were
+                            if window_id == id
+                                || deferred.contains_key(&window_id)
+                            {
                                 continue;
                             }
 
@@ -1192,6 +1229,15 @@ async fn run_instance<P>(
 
                         current_compositor = next_compositor;
                         window = window_manager.get_mut(id).unwrap();
+
+                        build_deferred_window(
+                            &program,
+                            id,
+                            window,
+                            &mut user_interfaces,
+                            &mut deferred,
+                            &mut clipboard,
+                        );
 
                         // Window scale factor changed during a redraw request
                         if logical_size != window.state.logical_size() {
@@ -1406,13 +1452,12 @@ async fn run_instance<P>(
                     continue;
                 }
 
-                let mut uis_stale = false;
+                let mut outdated = Vec::new();
                 let mut resized = false;
                 for (id, window) in window_manager.iter_mut() {
                     if skip && !window.resize_enabled {
                         continue;
                     }
-                    let interact_span = debug::interact(id);
                     let mut window_events = vec![];
 
                     events.retain(|(window_id, event)| {
@@ -1423,6 +1468,30 @@ async fn run_instance<P>(
                             true
                         }
                     });
+
+                    if deferred.contains_key(&id) {
+                        // Its interface is the one it had, so only an event
+                        // can change it
+                        if window_events.is_empty() {
+                            #[cfg(feature = "unconditional-rendering")]
+                            window.request_redraw(
+                                window::RedrawRequest::NextFrame,
+                            );
+
+                            continue;
+                        }
+
+                        build_deferred_window(
+                            &program,
+                            id,
+                            window,
+                            &mut user_interfaces,
+                            &mut deferred,
+                            &mut clipboard,
+                        );
+                    }
+
+                    let interact_span = debug::interact(id);
                     #[cfg(wayland_platform)]
                     window_events.push(core::Event::PlatformSpecific(
                         core::event::PlatformSpecific::Wayland(
@@ -1511,7 +1580,7 @@ async fn run_instance<P>(
                             window.request_redraw(_redraw_request);
                         }
                         user_interface::State::Outdated => {
-                            uis_stale = true;
+                            outdated.push(id);
                         }
                     }
 
@@ -1548,7 +1617,13 @@ async fn run_instance<P>(
                     });
                 }
 
-                if !messages.is_empty() || uis_stale {
+                if !messages.is_empty() || !outdated.is_empty() {
+                    let mut keys = view_keys(&program, &window_manager);
+
+                    for id in &outdated {
+                        let _ = keys.remove(id);
+                    }
+
                     let cached_interfaces: FxHashMap<_, _> =
                         ManuallyDrop::into_inner(user_interfaces)
                             .into_iter()
@@ -1558,12 +1633,15 @@ async fn run_instance<P>(
                     let actions =
                         update(&mut program, &mut runtime, &mut messages);
 
-                    user_interfaces = ManuallyDrop::new(build_user_interfaces(
-                        &program,
-                        &mut window_manager,
-                        cached_interfaces,
-                        &mut clipboard,
-                    ));
+                    user_interfaces =
+                        ManuallyDrop::new(rebuild_user_interfaces(
+                            &program,
+                            &mut window_manager,
+                            cached_interfaces,
+                            &mut deferred,
+                            &keys,
+                            &mut clipboard,
+                        ));
 
                     for action in actions {
                         let exited = run_action!(action);
@@ -1577,8 +1655,10 @@ async fn run_instance<P>(
                             || dnd_surface_id == Some(id)
                     });
 
-                    for (_id, window) in window_manager.iter_mut() {
-                        window.raw.request_redraw();
+                    for (id, window) in window_manager.iter_mut() {
+                        if !deferred.contains_key(&id) {
+                            window.raw.request_redraw();
+                        }
                     }
                 }
 
@@ -1698,6 +1778,14 @@ async fn run_instance<P>(
                         continue;
                     }
                 };
+                build_deferred(
+                    &program,
+                    &mut window_manager,
+                    &mut user_interfaces,
+                    &mut deferred,
+                    &mut clipboard,
+                );
+
                 let queued = clipboard.get_queued();
                 for crate::clipboard::StartDnd {
                     internal,
@@ -2690,6 +2778,120 @@ where
             ))
         })
         .collect()
+}
+
+/// Returns the view key of every window that has one.
+fn view_keys<P: Program, C>(
+    program: &program::Instance<P>,
+    window_manager: &WindowManager<P, C>,
+) -> FxHashMap<window::Id, u64>
+where
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    window_manager
+        .ids()
+        .filter_map(|id| Some((id, program.view_key(id)?)))
+        .collect()
+}
+
+/// Rebuilds the interfaces of the windows an update changed.
+///
+/// A window whose view key is still the one in `keys`, taken before the
+/// update, shows the same interface as before. Its cache goes to `deferred`
+/// instead, to be built once something reaches the window: see
+/// [`build_deferred`]. Windows missing from `keys` are always rebuilt.
+fn rebuild_user_interfaces<'a, P: Program, C>(
+    program: &'a program::Instance<P>,
+    window_manager: &mut WindowManager<P, C>,
+    mut caches: FxHashMap<window::Id, user_interface::Cache>,
+    deferred: &mut FxHashMap<window::Id, user_interface::Cache>,
+    keys: &FxHashMap<window::Id, u64>,
+    clipboard: &mut Clipboard,
+) -> FxHashMap<window::Id, UserInterface<'a, P::Message, P::Theme, P::Renderer>>
+where
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    // An interface built since its window was deferred is the newer one.
+    for (id, cache) in deferred.drain() {
+        let _ = caches.entry(id).or_insert(cache);
+    }
+
+    let (unchanged, changed) = caches.into_iter().partition(|(id, _)| {
+        keys.get(id)
+            .is_some_and(|key| program.view_key(*id) == Some(*key))
+    });
+
+    *deferred = unchanged;
+
+    build_user_interfaces(program, window_manager, changed, clipboard)
+}
+
+/// Builds every interface deferred by [`rebuild_user_interfaces`].
+fn build_deferred<'a, P: Program, C>(
+    program: &'a program::Instance<P>,
+    window_manager: &mut WindowManager<P, C>,
+    user_interfaces: &mut FxHashMap<
+        window::Id,
+        UserInterface<'a, P::Message, P::Theme, P::Renderer>,
+    >,
+    deferred: &mut FxHashMap<window::Id, user_interface::Cache>,
+    clipboard: &mut Clipboard,
+) where
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    for (id, cache) in std::mem::take(deferred) {
+        if let Some(window) = window_manager.get_mut(id) {
+            let _ = user_interfaces.entry(id).or_insert_with(|| {
+                build_user_interface(
+                    program,
+                    cache,
+                    &mut window.renderer,
+                    window.state.logical_size(),
+                    id,
+                    window.raw.clone(),
+                    window.prev_dnd_destination_rectangles_count,
+                    clipboard,
+                )
+            });
+        }
+    }
+}
+
+/// Builds the interface of `window`, if [`rebuild_user_interfaces`] deferred
+/// it.
+fn build_deferred_window<'a, P: Program, C>(
+    program: &'a program::Instance<P>,
+    id: window::Id,
+    window: &mut window::Window<P, C>,
+    user_interfaces: &mut FxHashMap<
+        window::Id,
+        UserInterface<'a, P::Message, P::Theme, P::Renderer>,
+    >,
+    deferred: &mut FxHashMap<window::Id, user_interface::Cache>,
+    clipboard: &mut Clipboard,
+) where
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    let Some(cache) = deferred.remove(&id) else {
+        return;
+    };
+
+    let _ = user_interfaces.entry(id).or_insert_with(|| {
+        build_user_interface(
+            program,
+            cache,
+            &mut window.renderer,
+            window.state.logical_size(),
+            id,
+            window.raw.clone(),
+            window.prev_dnd_destination_rectangles_count,
+            clipboard,
+        )
+    });
 }
 
 /// Returns true if the provided event should cause a [`Program`] to
