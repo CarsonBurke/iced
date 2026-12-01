@@ -273,6 +273,23 @@ impl<P: Program> Daemon<P> {
         }
     }
 
+    /// Sets the view key logic of the [`Daemon`].
+    ///
+    /// A window whose key is unchanged after an update is not rebuilt or
+    /// redrawn. See [`Program::view_key`].
+    pub fn view_key(
+        self,
+        f: impl Fn(&P::State, window::Id) -> Option<u64>,
+    ) -> Daemon<
+        impl Program<State = P::State, Message = P::Message, Theme = P::Theme>,
+    > {
+        Daemon {
+            raw: program::with_view_key(self.raw, f),
+            settings: self.settings,
+            presets: self.presets,
+        }
+    }
+
     /// Sets the executor of the [`Daemon`].
     pub fn executor<E>(
         self,
@@ -388,6 +405,14 @@ impl<P: Program> Program for Daemon<P> {
         window: window::Id,
     ) -> f64 {
         debug::hot(|| self.raw.scale_factor(state, window))
+    }
+
+    fn view_key(
+        &self,
+        state: &<Self as Program>::State,
+        window: window::Id,
+    ) -> Option<u64> {
+        debug::hot(|| self.raw.view_key(state, window))
     }
 
     fn presets(&self) -> &[Preset<<Self as Program>::State, Self::Message>] {

@@ -432,6 +432,26 @@ impl<P: Program> Application<P> {
         }
     }
 
+    /// Sets the view key logic of the [`Application`].
+    ///
+    /// When the key is unchanged after an update, the window is not rebuilt
+    /// or redrawn. See [`Program::view_key`].
+    pub fn view_key(
+        self,
+        f: impl Fn(&P::State) -> Option<u64>,
+    ) -> Application<
+        impl Program<State = P::State, Message = P::Message, Theme = P::Theme>,
+    > {
+        Application {
+            raw: program::with_view_key(self.raw, move |state, _window| {
+                f(state)
+            }),
+            settings: self.settings,
+            window: self.window,
+            presets: self.presets,
+        }
+    }
+
     /// Sets the executor of the [`Application`].
     pub fn executor<E>(
         self,
@@ -548,6 +568,14 @@ impl<P: Program> Program for Application<P> {
         window: window::Id,
     ) -> f64 {
         debug::hot(|| self.raw.scale_factor(state, window))
+    }
+
+    fn view_key(
+        &self,
+        state: &<Self as Program>::State,
+        window: window::Id,
+    ) -> Option<u64> {
+        debug::hot(|| self.raw.view_key(state, window))
     }
 
     fn presets(
