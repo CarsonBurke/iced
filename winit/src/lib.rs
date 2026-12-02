@@ -384,7 +384,7 @@ where
                                     (
                                         ControlFlow::WaitUntil(current),
                                         ControlFlow::WaitUntil(new),
-                                    ) if current < new => {}
+                                    ) if current > Instant::now() && current < new => {}
                                     (
                                         ControlFlow::WaitUntil(target),
                                         ControlFlow::Wait,
